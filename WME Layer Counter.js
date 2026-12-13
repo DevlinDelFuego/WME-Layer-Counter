@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         WME Layer Counter
 // @namespace    https://greasyfork.org/en/scripts/476456-wme-layer-counter
-// @version      2026.5.7.1
+// @version      2026.12.13.2
 // @description  See how many layers you have active in WME.
 // @match        *://*.waze.com/*editor*
 // @exclude      *://*.waze.com/user/editor*
+// @exclude      *://*.waze.com/editor/sdk/*
 // @grant        none
 // @license      GPLv3
 // ==/UserScript==
@@ -22,26 +23,48 @@
 
     // layerName -> { visible: boolean } — populated via SDK layer events
     const layerRegistry = new Map();
+    const layerVersions = new Map();
+
+    function refreshUI() {
+        const activeLayersText = document.getElementById('active-layers');
+        const totalLayersText = document.getElementById('total-layers');
+        if (activeLayersText || totalLayersText) {
+            updateTabContent(activeLayersText, totalLayersText);
+        }
+        if (_isButtonVisible) {
+            updateLayerCount();
+        }
+    }
 
     function setupLayerTracking(wmeSDK) {
-        wmeSDK.Events.on({
-            eventName: 'wme-map-layer-added',
-            eventHandler: ({ layerName }) => {
-                let visible = false;
-                try { visible = wmeSDK.Map.isLayerVisible({ layerName }); } catch (e) {}
-                layerRegistry.set(layerName, { visible });
+        const syncLayer = async ({ layerName }) => {
+            const version = (layerVersions.get(layerName) ?? 0) + 1;
+            layerVersions.set(layerName, version);
+
+            let visible = false;
+            try {
+                visible = await wmeSDK.Map.isLayerVisible({ layerName });
+            } catch (e) {
+                if (!(e instanceof wmeSDK.Errors.InvalidStateError)) {
+                    console.error(`${SCRIPT_NAME}: isLayerVisible failed for "${layerName}"`, e);
+                }
+                return;
             }
-        });
+
+            if (layerVersions.get(layerName) !== version) return;
+
+            layerRegistry.set(layerName, { visible });
+            refreshUI();
+        };
+
+        wmeSDK.Events.on({ eventName: 'wme-map-layer-added', eventHandler: syncLayer });
+        wmeSDK.Events.on({ eventName: 'wme-map-layer-changed', eventHandler: syncLayer });
         wmeSDK.Events.on({
             eventName: 'wme-map-layer-removed',
-            eventHandler: ({ layerName }) => layerRegistry.delete(layerName)
-        });
-        wmeSDK.Events.on({
-            eventName: 'wme-map-layer-changed',
             eventHandler: ({ layerName }) => {
-                let visible = false;
-                try { visible = wmeSDK.Map.isLayerVisible({ layerName }); } catch (e) {}
-                layerRegistry.set(layerName, { visible });
+                layerVersions.set(layerName, (layerVersions.get(layerName) ?? 0) + 1);
+                layerRegistry.delete(layerName);
+                refreshUI();
             }
         });
     }
@@ -54,13 +77,20 @@
         return { active, total: layerRegistry.size };
     }
 
+    function buildLayerTooltip() {
+        const visibleLayers = [...layerRegistry.entries()]
+            .filter(([, { visible }]) => visible)
+            .map(([name]) => name);
+        return `Active (${visibleLayers.length}/${layerRegistry.size}):\n${visibleLayers.join('\n') || '(none)'}`;
+    }
+
     function createLayerCountElement() {
         if (document.getElementById('layer-count-monitor')) return;
 
         _$layerCountElem = document.createElement('div');
         _$layerCountElem.innerHTML = `
-            <div id="layer-count-monitor" class="toolbar-button" style="font-weight: bold; font-size: 16px; border-radius: 10px; margin-left: 4px; background-color: white;" title="Active Layers / Total Layers">
-                <div class="item-container" style="padding-left: 10px; padding-right: 10px; cursor: default;">
+            <div id="layer-count-monitor" class="toolbar-button" style="font-weight: bold; font-size: 16px; border-radius: 10px; margin-left: 4px; color:inherit; background-color: white;" title="${buildLayerTooltip()}">
+                <div class="item-container" style="padding-left: 10px; padding-right: 10px; cursor: default; color:inherit;">
                 </div>
             </div>`;
 
@@ -85,6 +115,10 @@
             if (itemContainer) {
                 itemContainer.textContent = `${active}/${total}`;
             }
+            const monitor = _$layerCountElem.querySelector('#layer-count-monitor');
+            if (monitor) {
+                monitor.title = buildLayerTooltip();
+            }
         }
     }
 
@@ -108,6 +142,8 @@
     }
 
     const CHANGELOG = [
+        { version: '2026.12.13.2', notes: 'Migrated to WME SDK async mode and consolidated layer event tracking.' },
+        { version: '2026.12.13.1', notes: 'Added layer list display in script tab.' },
         { version: '2026.5.7.1', notes: 'Removed deprecated W.map.olMap. Layer tracking now uses SDK events. Removed WazeWrap dependency. Active/Total replaces Active/Max.' },
         { version: '2025.12.26.1', notes: 'Updated to new WME SDK.' },
         { version: '2024.7.15.1', notes: 'Script now remembers your show/hide choice.' },
@@ -187,6 +223,16 @@
         totalLayersText.id = 'total-layers';
         tabPane.appendChild(totalLayersText);
 
+        const layerListTitle = document.createElement('p');
+        layerListTitle.style.cssText = 'font-weight:bold;margin-top:10px;margin-bottom:4px;font-size:12px;';
+        layerListTitle.textContent = 'Active Layers:';
+        tabPane.appendChild(layerListTitle);
+
+        const layerList = document.createElement('div');
+        layerList.id = 'layer-list';
+        layerList.style.cssText = 'font-size:11px;max-height:auto;overflow-y:auto;border:1px solid #ddd;border-radius:4px;padding:4px;';
+        tabPane.appendChild(layerList);
+
         const madeBy = document.createElement('p');
         madeBy.textContent = 'Made by DevlinDelFuego';
         madeBy.style.margin = '0';
@@ -200,9 +246,9 @@
         showChangelogBanner(tabPane);
         updateTabContent(activeLayersText, totalLayersText);
 
+        // Lightweight guard: re-inject toolbar badge only if WME re-renders .secondary-toolbar
         setInterval(() => {
-            updateTabContent(activeLayersText, totalLayersText);
-            if (_isButtonVisible) {
+            if (_isButtonVisible && !document.getElementById('layer-count-monitor')) {
                 updateLayerCount();
             }
         }, 1000);
@@ -212,60 +258,57 @@
         const { active, total } = getLayerCounts();
         if (activeLayersText) activeLayersText.textContent = `Active Layers: ${active}`;
         if (totalLayersText) totalLayersText.textContent = `Total Layers: ${total}`;
-    }
 
-    function observeLayerChanges(wmeSDK) {
-        const updateAll = () => {
-            const activeLayersText = document.getElementById('active-layers');
-            const totalLayersText = document.getElementById('total-layers');
-            if (activeLayersText || totalLayersText) {
-                updateTabContent(activeLayersText, totalLayersText);
+        const layerList = document.getElementById('layer-list');
+        if (layerList) {
+            layerList.innerHTML = '';
+            const sorted = [...layerRegistry.entries()].sort(([a], [b]) => a.localeCompare(b));
+            for (const [layerName, { visible }] of sorted) {
+                const item = document.createElement('div');
+                item.style.cssText = `padding:2px 6px;border-radius:3px;margin-bottom:2px;font-size:11px;color:white; background:${visible ? '#2873ff' : '#ff8843'};`;
+                item.textContent = `${visible ? '✓' : '✗'} ${layerName}`;
+                layerList.appendChild(item);
             }
-            if (_isButtonVisible) {
-                updateLayerCount();
-            }
-        };
-
-        wmeSDK.Events.on({ eventName: 'wme-map-layer-changed', eventHandler: updateAll });
-        wmeSDK.Events.on({ eventName: 'wme-map-layer-added', eventHandler: updateAll });
-        wmeSDK.Events.on({ eventName: 'wme-map-layer-removed', eventHandler: updateAll });
+        }
     }
 
     // Initialize the script
-    function initialize() {
-        const currentWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
-        const sdkInit = currentWindow.SDK_INITIALIZED;
-
-        if (!sdkInit) {
-            console.log('WME SDK initialization signal not found. Waiting for wme-ready.');
-            document.addEventListener('wme-ready', () => {
-                const win = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
-                if (win.SDK_INITIALIZED) {
-                    win.SDK_INITIALIZED.then(() => {
-                        if (typeof win.getWmeSdk === 'function') {
-                            _wmeSDK = win.getWmeSdk({ scriptId: SCRIPT_ID, scriptName: SCRIPT_NAME });
-                            setupLayerTracking(_wmeSDK);
-                            addScriptTab(_wmeSDK);
-                            injectLayerCountElement();
-                            observeLayerChanges(_wmeSDK);
-                        }
-                    });
-                }
-            }, { once: true });
+    async function init(currentWindow) {
+        if (typeof currentWindow.getWmeSdk !== 'function') {
+            console.error(`${SCRIPT_NAME}: getWmeSdk function not found.`);
             return;
         }
 
-        sdkInit.then(() => {
-            if (typeof currentWindow.getWmeSdk === 'function') {
-                _wmeSDK = currentWindow.getWmeSdk({ scriptId: SCRIPT_ID, scriptName: SCRIPT_NAME });
-                setupLayerTracking(_wmeSDK);
-                addScriptTab(_wmeSDK);
-                injectLayerCountElement();
-                observeLayerChanges(_wmeSDK);
-            } else {
-                console.error('WME SDK getWmeSdk function not found.');
-            }
+        _wmeSDK = currentWindow.getWmeSdk({
+            scriptId: SCRIPT_ID,
+            scriptName: SCRIPT_NAME,
+            mode: 'async',
         });
+
+        // Register layer listeners immediately so early startup layers are captured
+        setupLayerTracking(_wmeSDK);
+
+        if (!(await _wmeSDK.State.isReady())) {
+            await _wmeSDK.Events.once({ eventName: 'wme-ready' });
+        }
+
+        await addScriptTab(_wmeSDK);
+        injectLayerCountElement();
+    }
+
+    function initialize() {
+        const currentWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+        if (!currentWindow.SDK_INITIALIZED) {
+            console.warn(`${SCRIPT_NAME}: SDK_INITIALIZED is undefined.`);
+            return;
+        }
+
+        currentWindow.SDK_INITIALIZED
+            .then(() => init(currentWindow))
+            .catch((err) => {
+                console.error(`${SCRIPT_NAME}: SDK initialization failed`, err);
+            });
     }
 
     // Call the initialize function
